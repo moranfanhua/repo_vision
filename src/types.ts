@@ -2,6 +2,7 @@ export interface AuthorInfo {
   id: string;
   name: string;
   email: string;
+  avatarUrl?: string;
   totalCommits: number;
   totalLines: number;
   firstCommitAt: number;

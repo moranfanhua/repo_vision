@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useMemo } from 'react';
-import { AuthorInfo, CommitEvent, MetricMode, SortMode, TimelineData, ViewMode } from '../types';
-import { getAuthorColor, getInitials, hexToRgba } from '../utils/colors';
+import React, { useEffect, useRef, useMemo, useState } from 'react';
+import { AuthorInfo, MetricMode, SortMode, TimelineData, ViewMode } from '../types';
+import { getAuthorColor, getInitials, hexToRgba, lightenHex } from '../utils/colors';
 
 interface SwimlaneCanvasProps {
   data: TimelineData;
@@ -11,19 +11,30 @@ interface SwimlaneCanvasProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
 }
 
+export const TIMELINE_PHASE_END = 0.8;
+const CURVE_BINS = 180;
+
+function easeOutCubic(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
+}
+
+function easeOutQuart(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 4);
+}
+
 function formatDate(ms: number): string {
   const d = new Date(ms);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return `${y}.${m}.${day}`;
 }
 
 function formatMonth(ms: number): string {
   const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  return `${y}/${m}`;
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
 function formatNumber(n: number): string {
@@ -32,10 +43,53 @@ function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
-export const TIMELINE_PHASE_END = 0.82;
+function drawAvatar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  author: AuthorInfo,
+  color: string,
+  active: boolean,
+  energy: number,
+  img?: HTMLImageElement
+) {
+  // Luminous halo when actively committing
+  if (energy > 0.08) {
+    const halo = ctx.createRadialGradient(x, y, r * 0.8, x, y, r + 6 + energy * 10);
+    halo.addColorStop(0, hexToRgba(color, 0.55 * energy));
+    halo.addColorStop(1, hexToRgba(color, 0));
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(x, y, r + 6 + energy * 10, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-function easeOutCubic(t: number): number {
-  return 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.closePath();
+
+  if (img && img.complete && img.naturalWidth > 0) {
+    ctx.save();
+    ctx.clip();
+    ctx.globalAlpha = active ? 1 : 0.35;
+    ctx.drawImage(img, x - r, y - r, r * 2, r * 2);
+    ctx.restore();
+  } else {
+    ctx.fillStyle = active ? hexToRgba(color, 0.24) : 'rgba(30, 41, 59, 0.45)';
+    ctx.fill();
+    ctx.fillStyle = active ? '#f8fafc' : '#64748b';
+    ctx.font = `600 ${Math.max(9, Math.floor(r * 0.78))}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(getInitials(author.name), x, y + 0.5);
+  }
+
+  ctx.lineWidth = active ? 1.8 + energy * 0.8 : 1;
+  ctx.strokeStyle = active ? (energy > 0.25 ? lightenHex(color, 0.25) : color) : 'rgba(148, 163, 184, 0.2)';
+  ctx.stroke();
+  ctx.restore();
 }
 
 export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
@@ -47,8 +101,26 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
   canvasRef,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const avatarImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const [, setAvatarTick] = useState(0);
 
-  // Sort authors according to sortMode
+  // Preload GitHub avatars with CORS anonymous so canvas video export is never tainted
+  useEffect(() => {
+    const map = new Map<string, HTMLImageElement>();
+    avatarImagesRef.current = map;
+
+    data.authors.forEach((a) => {
+      if (!a.avatarUrl) return;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        map.set(a.id, img);
+        setAvatarTick((t) => t + 1);
+      };
+      img.src = a.avatarUrl;
+    });
+  }, [data]);
+
   const sortedAuthors = useMemo(() => {
     const list = [...data.authors];
     if (sortMode === 'firstCommit') {
@@ -61,7 +133,6 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
     return list;
   }, [data.authors, sortMode, metricMode]);
 
-  // Precompute color map & row index map
   const authorMeta = useMemo(() => {
     const colorMap = new Map<string, string>();
     const rowMap = new Map<string, number>();
@@ -72,17 +143,86 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
     return { colorMap, rowMap };
   }, [sortedAuthors]);
 
-  // Precompute global activity sparkline bins (120 bins)
-  const sparkline = useMemo(() => {
-    const bins = 120;
-    const counts = new Array<number>(bins).fill(0);
+  // Precompute Gaussian-smoothed density waveform per author + global sparkline
+  const curves = useMemo(() => {
     const span = Math.max(1, data.endTime - data.startTime);
+    const rawByAuthor = new Map<string, Float64Array>();
+    const globalRaw = new Float64Array(CURVE_BINS);
+
+    data.authors.forEach((a) => {
+      rawByAuthor.set(a.id, new Float64Array(CURVE_BINS));
+    });
+
     for (const c of data.commits) {
-      const idx = Math.min(bins - 1, Math.max(0, Math.floor(((c.t - data.startTime) / span) * bins)));
-      counts[idx] += metricMode === 'commits' ? (c.c ?? 1) : Math.min(2000, c.add + c.del);
+      const bin = Math.min(
+        CURVE_BINS - 1,
+        Math.max(0, Math.floor(((c.t - data.startTime) / span) * (CURVE_BINS - 1)))
+      );
+      const val =
+        metricMode === 'commits'
+          ? c.c ?? 1
+          : Math.log10(c.add + c.del + 1) * Math.sqrt(c.add + c.del + 1);
+      const arr = rawByAuthor.get(c.a);
+      if (arr) arr[bin] += val;
+      globalRaw[bin] += metricMode === 'commits' ? c.c ?? 1 : Math.min(3000, c.add + c.del);
     }
-    const maxVal = Math.max(1, ...counts);
-    return { counts, maxVal };
+
+    // Smooth with a small Gaussian kernel (sigma = 1.6 bins) for silky mountain ridges
+    const kernel = [0.06, 0.16, 0.28, 0.36, 0.28, 0.16, 0.06];
+    const halfK = 3;
+
+    const smoothArray = (src: Float64Array) => {
+      const out = new Float64Array(CURVE_BINS);
+      for (let i = 0; i < CURVE_BINS; i++) {
+        let sum = 0;
+        let wSum = 0;
+        for (let k = -halfK; k <= halfK; k++) {
+          const j = i + k;
+          if (j >= 0 && j < CURVE_BINS) {
+            const w = kernel[k + halfK];
+            sum += src[j] * w;
+            wSum += w;
+          }
+        }
+        out[i] = wSum > 0 ? sum / wSum : 0;
+      }
+      return out;
+    };
+
+    const smoothedByAuthor = new Map<string, Float64Array>();
+    let globalPeak = 1e-6;
+
+    rawByAuthor.forEach((raw, id) => {
+      const sm = smoothArray(raw);
+      // Apply gentle power compression so smaller contributors remain clearly visible
+      for (let i = 0; i < CURVE_BINS; i++) {
+        sm[i] = Math.pow(sm[i], 0.72);
+        if (sm[i] > globalPeak) globalPeak = sm[i];
+      }
+      smoothedByAuthor.set(id, sm);
+    });
+
+    // Normalize 0..1 with slight per-author boost blended with global scale
+    const normalizedByAuthor = new Map<string, Float64Array>();
+    smoothedByAuthor.forEach((sm, id) => {
+      let ownPeak = 1e-6;
+      for (let i = 0; i < CURVE_BINS; i++) if (sm[i] > ownPeak) ownPeak = sm[i];
+      const norm = new Float64Array(CURVE_BINS);
+      // 65% global scale (preserves relative size) + 35% local scale (keeps quiet authors readable)
+      const denom = globalPeak * 0.65 + ownPeak * 0.35;
+      for (let i = 0; i < CURVE_BINS; i++) {
+        norm[i] = Math.min(1, sm[i] / denom);
+      }
+      normalizedByAuthor.set(id, norm);
+    });
+
+    const globalSmoothed = smoothArray(globalRaw);
+    let globalSparkMax = 1e-6;
+    for (let i = 0; i < CURVE_BINS; i++) {
+      if (globalSmoothed[i] > globalSparkMax) globalSparkMax = globalSmoothed[i];
+    }
+
+    return { normalizedByAuthor, globalSmoothed, globalSparkMax };
   }, [data, metricMode]);
 
   useEffect(() => {
@@ -93,7 +233,7 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = container.getBoundingClientRect();
     const width = Math.max(640, Math.floor(rect.width));
-    const height = Math.max(380, Math.floor(rect.height));
+    const height = Math.max(400, Math.floor(rect.height));
 
     if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
       canvas.width = Math.floor(width * dpr);
@@ -106,22 +246,26 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // 1. Background
-    const bgGrad = ctx.createRadialGradient(width * 0.25, 0, 20, width * 0.5, height * 0.5, width * 0.9);
-    bgGrad.addColorStop(0, '#101a30');
-    bgGrad.addColorStop(1, '#070b14');
-    ctx.fillStyle = bgGrad;
+    // 1. Deep Obsidian Studio Background with subtle top ambient aura
+    ctx.fillStyle = '#05070e';
     ctx.fillRect(0, 0, width, height);
 
-    // Layout dimensions
-    const headerH = 68;
-    const footerH = 56;
-    const leftW = Math.min(230, Math.max(175, width * 0.19));
+    const topAura = ctx.createRadialGradient(width * 0.55, -40, 20, width * 0.55, height * 0.35, width * 0.72);
+    topAura.addColorStop(0, 'rgba(99, 102, 241, 0.11)');
+    topAura.addColorStop(0.5, 'rgba(6, 182, 212, 0.04)');
+    topAura.addColorStop(1, 'rgba(5, 7, 14, 0)');
+    ctx.fillStyle = topAura;
+    ctx.fillRect(0, 0, width, height);
+
+    // Layout
+    const headerH = 74;
+    const footerH = 52;
+    const leftW = Math.min(250, Math.max(195, width * 0.21));
     const rightPad = 28;
-    const plotX = leftW;
-    const plotY = headerH + 22;
-    const plotW = Math.max(200, width - leftW - rightPad);
-    const plotH = Math.max(160, height - plotY - footerH - 12);
+    const plotX = leftW + 8;
+    const plotY = headerH + 26;
+    const plotW = Math.max(220, width - plotX - rightPad);
+    const plotH = Math.max(180, height - plotY - footerH - 12);
 
     const timelineProgress = Math.min(1, progress / TIMELINE_PHASE_END);
     const finaleProgress =
@@ -132,13 +276,12 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
     const span = Math.max(1, data.endTime - data.startTime);
     const currentTime = data.startTime + timelineProgress * span;
 
-    // Time mapping function based on viewMode
     let viewStart = data.startTime;
     let viewEnd = data.endTime;
     let playheadX = plotX + timelineProgress * plotW;
 
     if (viewMode === 'window') {
-      const windowSpan = span * 0.3;
+      const windowSpan = span * 0.32;
       const playheadRatio = 0.82;
       viewStart = currentTime - windowSpan * playheadRatio;
       viewEnd = currentTime + windowSpan * (1 - playheadRatio);
@@ -149,25 +292,18 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
 
     // 2. Compute live cumulative stats up to currentTime
     const authorCounts = new Map<string, number>();
-    const authorLastPulse = new Map<string, number>(); // recency 0..1
     let totalCommitsNow = 0;
     let totalLinesNow = 0;
-    let latestCommit: CommitEvent | null = null;
-    const pulseWindowMs = span * 0.032;
 
     for (const c of data.commits) {
       if (c.t > currentTime) break;
-      const commitWeight = c.c ?? 1;
-      totalCommitsNow += commitWeight;
+      const w = c.c ?? 1;
+      totalCommitsNow += w;
       totalLinesNow += c.add + c.del;
-      latestCommit = c;
-      const prev = authorCounts.get(c.a) || 0;
-      authorCounts.set(c.a, prev + (metricMode === 'commits' ? commitWeight : c.add + c.del));
-      const age = currentTime - c.t;
-      if (age <= pulseWindowMs) {
-        const energy = 1 - age / pulseWindowMs;
-        authorLastPulse.set(c.a, Math.max(authorLastPulse.get(c.a) || 0, energy));
-      }
+      authorCounts.set(
+        c.a,
+        (authorCounts.get(c.a) || 0) + (metricMode === 'commits' ? w : c.add + c.del)
+      );
     }
 
     const maxAuthorMetric = Math.max(
@@ -175,32 +311,33 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
       ...sortedAuthors.map((a) => (metricMode === 'commits' ? a.totalCommits : a.totalLines))
     );
 
-    // 3. Draw vertical time grid lines
+    // 3. Architectural vertical time grid lines
     const gridSteps = 6;
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
     ctx.lineWidth = 1;
-    ctx.font = '11px Inter, system-ui, sans-serif';
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+    ctx.font = '500 10.5px Inter, system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.5)';
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
 
     for (let i = 0; i <= gridSteps; i++) {
       const frac = i / gridSteps;
       const gx = plotX + frac * plotW;
       const gt = viewStart + frac * (viewEnd - viewStart);
       ctx.beginPath();
-      ctx.moveTo(gx, plotY - 8);
+      ctx.moveTo(gx, plotY - 4);
       ctx.lineTo(gx, plotY + plotH);
       ctx.stroke();
 
       if (gt >= data.startTime - span * 0.05 && gt <= data.endTime + span * 0.05) {
-        ctx.fillText(formatMonth(gt), gx, plotY - 12);
+        ctx.fillText(formatMonth(gt), gx, plotY - 10);
       }
     }
 
-    // 4. Draw Release Tag milestone lines
+    // 4. Release Tag Milestone Hairlines
     ctx.save();
     ctx.beginPath();
-    ctx.rect(plotX - 2, plotY - 22, plotW + 4, plotH + 26);
+    ctx.rect(plotX - 2, plotY - 24, plotW + 4, plotH + 28);
     ctx.clip();
 
     for (const tag of data.tags) {
@@ -209,8 +346,8 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
       const passed = tag.t <= currentTime;
 
       ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = passed ? 'rgba(251, 191, 36, 0.45)' : 'rgba(148, 163, 184, 0.14)';
+      ctx.setLineDash([3, 5]);
+      ctx.strokeStyle = passed ? 'rgba(245, 158, 11, 0.36)' : 'rgba(255, 255, 255, 0.08)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(tx, plotY);
@@ -218,338 +355,350 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
       ctx.stroke();
       ctx.restore();
 
-      // Tag pill
       const label = tag.name;
-      ctx.font = '600 10px Inter, system-ui, sans-serif';
+      ctx.font = '600 9.5px Inter, system-ui, sans-serif';
       const tw = ctx.measureText(label).width + 12;
       const pillX = tx - tw / 2;
-      const pillY = plotY - 2;
-      ctx.fillStyle = passed ? 'rgba(251, 191, 36, 0.2)' : 'rgba(30, 41, 59, 0.7)';
-      ctx.strokeStyle = passed ? 'rgba(251, 191, 36, 0.65)' : 'rgba(148, 163, 184, 0.25)';
+      const pillY = plotY + 2;
+      ctx.fillStyle = passed ? 'rgba(245, 158, 11, 0.16)' : 'rgba(15, 23, 42, 0.72)';
+      ctx.strokeStyle = passed ? 'rgba(245, 158, 11, 0.55)' : 'rgba(255, 255, 255, 0.1)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.roundRect(pillX, pillY, tw, 17, 5);
+      ctx.roundRect(pillX, pillY, tw, 16, 8);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = passed ? '#fde68a' : '#94a3b8';
+      ctx.fillStyle = passed ? '#fcd34d' : '#64748b';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(label, tx, pillY + 8.5);
+      ctx.fillText(label, tx, pillY + 8);
     }
     ctx.restore();
 
-    // 5. Draw Swimlane Tracks & Left Sidebar Authors
+    // Helper to sample normalized curve at any fractional position 0..1
+    const sampleCurve = (arr: Float64Array, frac: number): number => {
+      if (frac <= 0) return arr[0];
+      if (frac >= 1) return arr[CURVE_BINS - 1];
+      const idxF = frac * (CURVE_BINS - 1);
+      const i0 = Math.floor(idxF);
+      const i1 = Math.min(CURVE_BINS - 1, i0 + 1);
+      const t = idxF - i0;
+      return arr[i0] * (1 - t) + arr[i1] * t;
+    };
+
+    // 5. Draw Luminous Ridged Waveform Swimlanes
     const authorCount = Math.max(1, sortedAuthors.length);
     const laneH = plotH / authorCount;
+    const waveMaxAmp = Math.min(laneH * 0.82, 46);
 
-    sortedAuthors.forEach((author: AuthorInfo, idx: number) => {
-      const y = plotY + laneH * (idx + 0.5);
-      const color = authorMeta.colorMap.get(author.id) || '#38bdf8';
-      const pulse = authorLastPulse.get(author.id) || 0;
+    sortedAuthors.forEach((author, idx) => {
+      const baseY = plotY + laneH * (idx + 0.82);
+      const centerY = plotY + laneH * (idx + 0.5);
+      const color = authorMeta.colorMap.get(author.id) || '#6366f1';
+      const brightColor = lightenHex(color, 0.28);
+      const curve = curves.normalizedByAuthor.get(author.id);
       const curVal = authorCounts.get(author.id) || 0;
       const hasStarted = currentTime >= author.firstCommitAt;
+      const liveEnergy = curve ? sampleCurve(curve, timelineProgress) : 0;
 
-      // Subtle alternating lane background
-      if (idx % 2 === 0) {
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
-        ctx.fillRect(14, plotY + laneH * idx, width - 14 - rightPad, laneH);
-      }
-
-      // Base rail across plot
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
-      ctx.lineWidth = 1.5;
+      // Subtle hairline lane divider
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(plotX, y);
-      ctx.lineTo(plotX + plotW, y);
+      ctx.moveTo(plotX, baseY);
+      ctx.lineTo(plotX + plotW, baseY);
       ctx.stroke();
 
-      // Active illuminated rail from author's firstCommitAt to min(currentTime, author.lastCommitAt)
-      if (hasStarted) {
-        const railStart = Math.max(plotX, timeToX(author.firstCommitAt));
-        const railEnd = Math.min(plotX + plotW, Math.min(playheadX, timeToX(currentTime)));
-        if (railEnd > railStart) {
-          const railGrad = ctx.createLinearGradient(railStart, y, railEnd, y);
-          railGrad.addColorStop(0, hexToRgba(color, 0.18));
-          railGrad.addColorStop(1, hexToRgba(color, 0.55 + pulse * 0.4));
-          ctx.strokeStyle = railGrad;
-          ctx.lineWidth = 2 + pulse * 1.5;
+      // Build screen-space polyline points for this author's ridge within [viewStart, viewEnd]
+      if (curve) {
+        const pts: Array<{ x: number; y: number }> = [];
+        for (let b = 0; b < CURVE_BINS; b++) {
+          const frac = b / (CURVE_BINS - 1);
+          const bt = data.startTime + frac * span;
+          if (bt < viewStart - span * 0.04 || bt > viewEnd + span * 0.04) continue;
+          const px = timeToX(bt);
+          const py = baseY - curve[b] * waveMaxAmp;
+          pts.push({ x: px, y: py });
+        }
+
+        if (pts.length >= 2) {
+          const traceSmoothPath = () => {
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x, pts[0].y);
+            for (let i = 0; i < pts.length - 1; i++) {
+              const xc = (pts[i].x + pts[i + 1].x) * 0.5;
+              const yc = (pts[i].y + pts[i + 1].y) * 0.5;
+              ctx.quadraticCurveTo(pts[i].x, pts[i].y, xc, yc);
+            }
+            const last = pts[pts.length - 1];
+            ctx.lineTo(last.x, last.y);
+          };
+
+          // A. Subtle ghost preview ahead of playhead (in sweep mode)
+          if (viewMode === 'sweep') {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(playheadX, plotY - 20, Math.max(0, plotX + plotW - playheadX), plotH + 30);
+            ctx.clip();
+
+            traceSmoothPath();
+            ctx.lineTo(pts[pts.length - 1].x, baseY);
+            ctx.lineTo(pts[0].x, baseY);
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
+            ctx.fill();
+
+            traceSmoothPath();
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.065)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // B. Illuminated ridge up to playheadX
+          ctx.save();
           ctx.beginPath();
-          ctx.moveTo(railStart, y);
-          ctx.lineTo(railEnd, y);
+          ctx.rect(plotX, plotY - 24, Math.max(0, playheadX - plotX), plotH + 36);
+          ctx.clip();
+
+          // Gradient area fill
+          traceSmoothPath();
+          ctx.lineTo(pts[pts.length - 1].x, baseY);
+          ctx.lineTo(pts[0].x, baseY);
+          ctx.closePath();
+
+          const fillGrad = ctx.createLinearGradient(0, baseY - waveMaxAmp, 0, baseY);
+          fillGrad.addColorStop(0, hexToRgba(color, 0.52));
+          fillGrad.addColorStop(0.55, hexToRgba(color, 0.16));
+          fillGrad.addColorStop(1, hexToRgba(color, 0.01));
+          ctx.fillStyle = fillGrad;
+          ctx.fill();
+
+          // Luminous top ridge stroke
+          traceSmoothPath();
+          ctx.strokeStyle = brightColor;
+          ctx.lineWidth = 1.8;
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 10;
           ctx.stroke();
+          ctx.restore();
+
+          // C. Active Comet Head riding the ridge at playheadX
+          if (hasStarted && liveEnergy > 0.025 && playheadX >= plotX && playheadX <= plotX + plotW) {
+            const headY = baseY - liveEnergy * waveMaxAmp;
+            const bloomR = 6 + liveEnergy * 18;
+            const bloom = ctx.createRadialGradient(playheadX, headY, 0.5, playheadX, headY, bloomR);
+            bloom.addColorStop(0, '#ffffff');
+            bloom.addColorStop(0.28, hexToRgba(brightColor, 0.9));
+            bloom.addColorStop(0.6, hexToRgba(color, 0.35));
+            bloom.addColorStop(1, hexToRgba(color, 0));
+
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+            ctx.fillStyle = bloom;
+            ctx.beginPath();
+            ctx.arc(playheadX, headY, bloomR, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
         }
       }
 
-      // Left Sidebar: Avatar circle
-      const avatarR = Math.min(14, Math.max(9, laneH * 0.32));
-      const avatarX = 32;
+      // 6. Left Sidebar Author Row
+      const avatarR = Math.min(13.5, Math.max(8.5, laneH * 0.32));
+      const avatarX = 30;
+      const avatarImg = avatarImagesRef.current.get(author.id);
 
-      if (pulse > 0.05) {
-        ctx.beginPath();
-        ctx.arc(avatarX, y, avatarR + 4 + pulse * 5, 0, Math.PI * 2);
-        ctx.fillStyle = hexToRgba(color, pulse * 0.35);
-        ctx.fill();
-      }
+      drawAvatar(ctx, avatarX, centerY, avatarR, author, color, hasStarted, liveEnergy, avatarImg);
 
-      ctx.beginPath();
-      ctx.arc(avatarX, y, avatarR, 0, Math.PI * 2);
-      ctx.fillStyle = hasStarted ? hexToRgba(color, 0.22) : 'rgba(30, 41, 59, 0.6)';
-      ctx.fill();
-      ctx.lineWidth = hasStarted ? 1.8 : 1;
-      ctx.strokeStyle = hasStarted ? color : 'rgba(148, 163, 184, 0.25)';
-      ctx.stroke();
-
-      ctx.fillStyle = hasStarted ? '#f8fafc' : '#64748b';
-      ctx.font = `600 ${Math.max(9, Math.floor(avatarR * 0.78))}px Inter, system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(getInitials(author.name), avatarX, y + 0.5);
-
-      // Author Name
-      const textX = avatarX + avatarR + 10;
-      const maxNameW = leftW - textX - 54;
+      const textX = avatarX + avatarR + 11;
+      const maxNameW = leftW - textX - 58;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.font = `${pulse > 0.2 ? '600' : '500'} ${Math.min(13, Math.max(10.5, laneH * 0.28))}px Inter, system-ui, sans-serif`;
-      ctx.fillStyle = hasStarted ? '#f1f5f9' : '#64748b';
+      ctx.font = `${liveEnergy > 0.18 ? '600' : '500'} ${Math.min(13, Math.max(10.5, laneH * 0.28))}px Inter, system-ui, sans-serif`;
+      ctx.fillStyle = hasStarted ? '#f1f5f9' : '#475569';
 
       let displayName = author.name;
       while (displayName.length > 3 && ctx.measureText(displayName).width > maxNameW) {
         displayName = displayName.slice(0, -1);
       }
       if (displayName !== author.name) displayName += '…';
-      ctx.fillText(displayName, textX, y - (laneH > 32 ? 5 : 0));
+      ctx.fillText(displayName, textX, centerY - (laneH > 30 ? 5 : 0));
 
-      // Mini progress bar under name if lane tall enough
-      if (laneH > 32) {
-        const barW = Math.max(30, maxNameW);
-        const barY = y + 8;
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.12)';
+      // Sleek tapered progress bar
+      if (laneH > 30) {
+        const barW = Math.max(36, maxNameW);
+        const barY = centerY + 8;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
         ctx.beginPath();
-        ctx.roundRect(textX, barY, barW, 3.5, 2);
+        ctx.roundRect(textX, barY, barW, 3, 2);
         ctx.fill();
 
         const fillW = (curVal / maxAuthorMetric) * barW;
         if (fillW > 0) {
-          ctx.fillStyle = color;
+          const barGrad = ctx.createLinearGradient(textX, barY, textX + fillW, barY);
+          barGrad.addColorStop(0, hexToRgba(color, 0.45));
+          barGrad.addColorStop(1, brightColor);
+          ctx.fillStyle = barGrad;
           ctx.beginPath();
-          ctx.roundRect(textX, barY, Math.max(2, fillW), 3.5, 2);
+          ctx.roundRect(textX, barY, Math.max(2, fillW), 3, 2);
           ctx.fill();
         }
       }
 
-      // Live counter on right side of sidebar
+      // Live tabular counter
       ctx.textAlign = 'right';
       ctx.font = '600 11.5px "JetBrains Mono", Inter, monospace';
-      ctx.fillStyle = hasStarted ? color : '#475569';
-      ctx.fillText(formatNumber(curVal), leftW - 14, y);
+      ctx.fillStyle = hasStarted ? brightColor : '#334155';
+      ctx.fillText(formatNumber(curVal), leftW - 6, centerY);
     });
 
-    // 6. Draw Commit Bubbles & Active Pulse Ripples (clipped to plot area)
+    // 7. Cinematic Light-Beam Playhead
     ctx.save();
+    const beamW = 34;
+    const beamGrad = ctx.createLinearGradient(playheadX - beamW, 0, playheadX + 6, 0);
+    beamGrad.addColorStop(0, 'rgba(99, 102, 241, 0)');
+    beamGrad.addColorStop(0.75, 'rgba(129, 140, 248, 0.12)');
+    beamGrad.addColorStop(0.95, 'rgba(255, 255, 255, 0.16)');
+    beamGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = beamGrad;
+    ctx.fillRect(playheadX - beamW, plotY - 4, beamW + 6, plotH + 4);
+
+    const coreGrad = ctx.createLinearGradient(0, plotY - 4, 0, plotY + plotH);
+    coreGrad.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+    coreGrad.addColorStop(0.7, 'rgba(199, 210, 254, 0.65)');
+    coreGrad.addColorStop(1, 'rgba(99, 102, 241, 0.1)');
+    ctx.strokeStyle = coreGrad;
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.rect(plotX, plotY - 4, plotW, plotH + 8);
-    ctx.clip();
-
-    for (const c of data.commits) {
-      if (c.t < viewStart - pulseWindowMs || c.t > viewEnd) continue;
-      const rowIdx = authorMeta.rowMap.get(c.a);
-      if (rowIdx === undefined) continue;
-
-      const x = timeToX(c.t);
-      const y = plotY + laneH * (rowIdx + 0.5);
-      const color = authorMeta.colorMap.get(c.a) || '#38bdf8';
-
-      const loc = c.add + c.del;
-      const baseR =
-        metricMode === 'lines'
-          ? Math.min(Math.max(3, laneH * 0.24), 2.5 + Math.log10(loc + 10) * 2.4)
-          : Math.min(Math.max(3, laneH * 0.2), 3 + Math.log10(loc + 10) * 1.4);
-
-      if (c.t > currentTime) {
-        // Upcoming ghost dot in sweep mode
-        ctx.beginPath();
-        ctx.arc(x, y, Math.max(1.6, baseR * 0.45), 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.12)';
-        ctx.fill();
-        continue;
-      }
-
-      const age = currentTime - c.t;
-      const isFresh = age <= pulseWindowMs;
-
-      if (isFresh) {
-        const energy = 1 - age / pulseWindowMs; // 1 -> 0
-        // Expanding shockwave ring
-        const rippleR = baseR + (1 - energy) * Math.min(26, laneH * 0.55);
-        ctx.beginPath();
-        ctx.arc(x, y, rippleR, 0, Math.PI * 2);
-        ctx.strokeStyle = hexToRgba(color, energy * 0.85);
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-
-        // Inner glow halo
-        ctx.beginPath();
-        ctx.arc(x, y, baseR * (1.35 + energy * 0.9), 0, Math.PI * 2);
-        ctx.fillStyle = hexToRgba(color, energy * 0.38);
-        ctx.fill();
-      }
-
-      // Core commit dot
-      ctx.beginPath();
-      ctx.arc(x, y, baseR, 0, Math.PI * 2);
-      ctx.fillStyle = isFresh ? '#ffffff' : hexToRgba(color, 0.82);
-      ctx.fill();
-    }
-
-    // 7. Playhead Laser Line
-    const laserGrad = ctx.createLinearGradient(playheadX, plotY, playheadX, plotY + plotH);
-    laserGrad.addColorStop(0, 'rgba(56, 189, 248, 0.95)');
-    laserGrad.addColorStop(0.5, 'rgba(129, 140, 248, 0.85)');
-    laserGrad.addColorStop(1, 'rgba(56, 189, 248, 0.25)');
-
-    ctx.strokeStyle = laserGrad;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(playheadX, plotY - 6);
+    ctx.moveTo(playheadX, plotY - 4);
     ctx.lineTo(playheadX, plotY + plotH);
     ctx.stroke();
 
-    // Playhead top diamond
-    ctx.fillStyle = '#38bdf8';
+    // Floating playhead date badge
+    const dateStr = formatDate(currentTime);
+    ctx.font = '600 10.5px "JetBrains Mono", Inter, monospace';
+    const badgeW = ctx.measureText(dateStr).width + 14;
+    const badgeX = Math.min(plotX + plotW - badgeW, Math.max(plotX, playheadX - badgeW / 2));
+    const badgeY = plotY - 22;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(playheadX, plotY - 2);
-    ctx.lineTo(playheadX - 5, plotY - 9);
-    ctx.lineTo(playheadX + 5, plotY - 9);
-    ctx.closePath();
+    ctx.roundRect(badgeX, badgeY, badgeW, 18, 9);
     ctx.fill();
+    ctx.stroke();
 
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(dateStr, badgeX + badgeW / 2, badgeY + 9);
     ctx.restore();
 
-    // 8. Canvas Header HUD (included in video export)
+    // 8. Clean Editorial Canvas Header HUD (captured in video)
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.font = '700 18px Inter, system-ui, sans-serif';
+    ctx.font = '700 19px Inter, system-ui, sans-serif';
     ctx.fillStyle = '#f8fafc';
     ctx.fillText(data.repoName, 20, 16);
 
-    // Latest commit ticker
-    if (latestCommit) {
-      const aObj = data.authors.find((a) => a.id === latestCommit!.a);
-      const aColor = authorMeta.colorMap.get(latestCommit.a) || '#38bdf8';
-      ctx.font = '500 12px "JetBrains Mono", Inter, monospace';
-      ctx.fillStyle = aColor;
-      const prefix = `${latestCommit.h} · ${aObj?.name ?? ''}`;
-      ctx.fillText(prefix, 20, 42);
-      const prefixW = ctx.measureText(prefix).width;
-      ctx.fillStyle = '#94a3b8';
-      const maxMsgW = Math.max(120, width - 380 - prefixW);
-      let msg = `  ${latestCommit.m}`;
-      while (msg.length > 6 && ctx.measureText(msg).width > maxMsgW) {
-        msg = msg.slice(0, -1);
-      }
-      if (msg.length < latestCommit.m.length + 2) msg += '…';
-      ctx.fillText(msg, 20 + prefixW, 42);
-    }
+    const metricTag = metricMode === 'commits' ? '按 Commit 数' : '按增减行数 (合并)';
+    ctx.font = '500 12px Inter, system-ui, sans-serif';
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(
+      `${data.authors.length} 位贡献者 · ${metricTag} · ${formatDate(data.startTime)} — ${formatDate(data.endTime)}`,
+      20,
+      43
+    );
 
-    // Right HUD: Live Date & Stats
+    // Right HUD stats
     ctx.textAlign = 'right';
     ctx.font = '700 22px "JetBrains Mono", Inter, monospace';
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillText(formatDate(currentTime), width - rightPad, 14);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(
+      metricMode === 'commits' ? formatNumber(totalCommitsNow) : formatNumber(totalLinesNow),
+      width - rightPad,
+      14
+    );
 
-    ctx.font = '500 12px Inter, system-ui, sans-serif';
+    ctx.font = '500 11.5px Inter, system-ui, sans-serif';
     ctx.fillStyle = '#94a3b8';
     ctx.fillText(
-      `Commits: ${totalCommitsNow.toLocaleString()}   ·   Lines Changed: ${formatNumber(totalLinesNow)}`,
+      metricMode === 'commits'
+        ? `累计 Commits · 增减 ${formatNumber(totalLinesNow)} 行`
+        : `累计增减行数 · ${totalCommitsNow.toLocaleString()} Commits`,
       width - rightPad,
       43
     );
 
-    // 9. Bottom Global Activity Sparkline Strip
+    // 9. Bottom Smooth Global Activity Area Strip
     const sparkY = height - footerH + 10;
     const sparkH = footerH - 22;
-    const binW = plotW / sparkline.counts.length;
 
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.7)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.roundRect(plotX, sparkY, plotW, sparkH, 6);
     ctx.fill();
-
-    sparkline.counts.forEach((val, idx) => {
-      const h = (val / sparkline.maxVal) * (sparkH - 6);
-      const bx = plotX + idx * binW;
-      const binFrac = idx / sparkline.counts.length;
-      const active = binFrac <= timelineProgress;
-      ctx.fillStyle = active ? 'rgba(56, 189, 248, 0.72)' : 'rgba(148, 163, 184, 0.2)';
-      ctx.fillRect(bx + 0.5, sparkY + sparkH - h - 2, Math.max(1, binW - 1.2), Math.max(1, h));
-    });
-
-    // Sparkline progress marker
-    const sparkCursorX = plotX + timelineProgress * plotW;
-    ctx.strokeStyle = '#f8fafc';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(sparkCursorX, sparkY);
-    ctx.lineTo(sparkCursorX, sparkY + sparkH);
     ctx.stroke();
 
-    // Left label for sparkline
+    const drawSparkArea = (clipRight: number, fillStyle: string | CanvasGradient, strokeStyle: string) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(plotX, sparkY, Math.max(0, clipRight - plotX), sparkH, 6);
+      ctx.clip();
+
+      ctx.beginPath();
+      ctx.moveTo(plotX, sparkY + sparkH);
+      for (let i = 0; i < CURVE_BINS; i++) {
+        const sx = plotX + (i / (CURVE_BINS - 1)) * plotW;
+        const sh = (curves.globalSmoothed[i] / curves.globalSparkMax) * (sparkH - 5);
+        ctx.lineTo(sx, sparkY + sparkH - sh);
+      }
+      ctx.lineTo(plotX + plotW, sparkY + sparkH);
+      ctx.closePath();
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let i = 0; i < CURVE_BINS; i++) {
+        const sx = plotX + (i / (CURVE_BINS - 1)) * plotW;
+        const sh = (curves.globalSmoothed[i] / curves.globalSparkMax) * (sparkH - 5);
+        if (i === 0) ctx.moveTo(sx, sparkY + sparkH - sh);
+        else ctx.lineTo(sx, sparkY + sparkH - sh);
+      }
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const sparkCursorX = plotX + timelineProgress * plotW;
+    drawSparkArea(plotX + plotW, 'rgba(148, 163, 184, 0.08)', 'rgba(148, 163, 184, 0.2)');
+    const sparkGrad = ctx.createLinearGradient(0, sparkY, 0, sparkY + sparkH);
+    sparkGrad.addColorStop(0, 'rgba(99, 102, 241, 0.55)');
+    sparkGrad.addColorStop(1, 'rgba(6, 182, 212, 0.06)');
+    drawSparkArea(sparkCursorX, sparkGrad, '#818cf8');
+
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.font = '500 11px Inter, system-ui, sans-serif';
     ctx.fillStyle = '#64748b';
-    ctx.fillText('全局活跃密度', 20, sparkY + sparkH / 2);
+    ctx.fillText('全局活跃趋势', 20, sparkY + sparkH / 2);
 
-    // 10. Finale Pie / Donut Chart Overlay (at end of animation)
+    // 10. Gallery-Grade Finale Donut / Pie Chart Overlay
     if (finaleProgress > 0) {
-      const overlayAlpha = easeOutCubic(Math.min(1, finaleProgress / 0.22));
-      const sweepT = easeOutCubic(Math.min(1, Math.max(0, (finaleProgress - 0.05) / 0.45)));
-      const legendT = easeOutCubic(Math.min(1, Math.max(0, (finaleProgress - 0.12) / 0.42)));
+      const fadeT = easeOutCubic(Math.min(1, finaleProgress / 0.22));
+      const scaleT = 0.95 + 0.05 * easeOutQuart(Math.min(1, finaleProgress / 0.35));
+      const sweepT = easeOutQuart(Math.min(1, Math.max(0, (finaleProgress - 0.04) / 0.48)));
+      const legendT = easeOutCubic(Math.min(1, Math.max(0, (finaleProgress - 0.1) / 0.42)));
 
-      // Frosted dark backdrop
-      ctx.save();
-      ctx.fillStyle = `rgba(7, 11, 20, ${0.88 * overlayAlpha})`;
-      ctx.fillRect(0, 0, width, height);
-
-      // Center card
-      const cardW = Math.min(860, width - 48);
-      const cardH = Math.min(480, height - 44);
-      const cardX = (width - cardW) / 2;
-      const cardY = (height - cardH) / 2;
-
-      ctx.globalAlpha = overlayAlpha;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.roundRect(cardX, cardY, cardW, cardH, 18);
-      ctx.fill();
-      ctx.stroke();
-
-      // Card Header
-      const metricLabel = metricMode === 'commits' ? 'Commit 数' : '增减行数 (合并)';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      ctx.font = '700 20px Inter, system-ui, sans-serif';
-      ctx.fillStyle = '#f8fafc';
-      ctx.fillText(`贡献占比总结 · ${metricLabel}`, cardX + 28, cardY + 22);
-
-      ctx.font = '500 12.5px Inter, system-ui, sans-serif';
-      ctx.fillStyle = '#94a3b8';
-      ctx.fillText(
-        `${data.repoName}   (${formatDate(data.startTime)} ~ ${formatDate(data.endTime)})`,
-        cardX + 28,
-        cardY + 50
-      );
-
-      // Prepare pie data sorted descending by selected metric
       const pieItems = [...data.authors]
         .map((a) => ({
           author: a,
           value: metricMode === 'commits' ? a.totalCommits : a.totalLines,
-          color: authorMeta.colorMap.get(a.id) || '#38bdf8',
+          color: authorMeta.colorMap.get(a.id) || '#6366f1',
         }))
         .filter((item) => item.value > 0)
         .sort((a, b) => b.value - a.value);
@@ -558,15 +707,77 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
         1,
         pieItems.reduce((sum, item) => sum + item.value, 0)
       );
+      const topColor = pieItems[0]?.color || '#6366f1';
 
-      // Pie geometry (left half of card)
-      const contentTop = cardY + 84;
-      const contentH = cardH - 104;
-      const pieAreaW = cardW * 0.48;
+      ctx.save();
+      ctx.fillStyle = `rgba(5, 7, 14, ${0.92 * fadeT})`;
+      ctx.fillRect(0, 0, width, height);
+
+      // Subtle ambient radial glow behind finale
+      const finGlow = ctx.createRadialGradient(
+        width * 0.36,
+        height * 0.52,
+        20,
+        width * 0.36,
+        height * 0.52,
+        Math.min(width, height) * 0.55
+      );
+      finGlow.addColorStop(0, hexToRgba(topColor, 0.16 * fadeT));
+      finGlow.addColorStop(1, 'rgba(5, 7, 14, 0)');
+      ctx.fillStyle = finGlow;
+      ctx.fillRect(0, 0, width, height);
+
+      // Centered scaled container
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(scaleT, scaleT);
+      ctx.translate(-width / 2, -height / 2);
+      ctx.globalAlpha = fadeT;
+
+      const cardW = Math.min(920, width - 48);
+      const cardH = Math.min(500, height - 44);
+      const cardX = (width - cardW) / 2;
+      const cardY = (height - cardH) / 2;
+
+      // Glass card
+      ctx.fillStyle = 'rgba(11, 16, 30, 0.88)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(cardX, cardY, cardW, cardH, 22);
+      ctx.fill();
+      ctx.stroke();
+
+      // Header
+      const metricLabel = metricMode === 'commits' ? 'Commit 数' : '增减行数 (合并)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = '700 21px Inter, system-ui, sans-serif';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(`贡献占比总览 · ${metricLabel}`, cardX + 32, cardY + 26);
+
+      ctx.font = '500 12.5px Inter, system-ui, sans-serif';
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(
+        `${data.repoName}   ·   ${formatDate(data.startTime)} — ${formatDate(data.endTime)}`,
+        cardX + 32,
+        cardY + 55
+      );
+
+      // Donut Chart (Left half)
+      const contentTop = cardY + 90;
+      const contentH = cardH - 114;
+      const pieAreaW = cardW * 0.47;
       const cx = cardX + pieAreaW * 0.52;
       const cy = contentTop + contentH * 0.5;
-      const outerR = Math.min(pieAreaW * 0.37, contentH * 0.44);
-      const innerR = outerR * 0.54;
+      const outerR = Math.min(pieAreaW * 0.38, contentH * 0.44);
+      const innerR = outerR * 0.58;
+
+      // Subtle track ring
+      ctx.beginPath();
+      ctx.arc(cx, cy, (outerR + innerR) / 2, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+      ctx.lineWidth = outerR - innerR;
+      ctx.stroke();
 
       const totalAngle = Math.PI * 2 * sweepT;
       let startAngle = -Math.PI / 2;
@@ -574,29 +785,32 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
       pieItems.forEach((item) => {
         const share = item.value / grandTotal;
         const sliceAngle = share * totalAngle;
-        if (sliceAngle <= 0.001) return;
+        if (sliceAngle <= 0.002) return;
 
         const endAngle = startAngle + sliceAngle;
+        const sliceGrad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+        sliceGrad.addColorStop(0, hexToRgba(item.color, 0.85));
+        sliceGrad.addColorStop(1, lightenHex(item.color, 0.14));
+
         ctx.beginPath();
         ctx.arc(cx, cy, outerR, startAngle, endAngle);
         ctx.arc(cx, cy, innerR, endAngle, startAngle, true);
         ctx.closePath();
-        ctx.fillStyle = item.color;
+        ctx.fillStyle = sliceGrad;
         ctx.fill();
 
-        // Crisp dark separator between slices
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#0b101e';
+        ctx.lineWidth = 2.5;
         ctx.stroke();
 
-        // Percentage label on slice if >= 5.5% and sweep almost done
-        if (share >= 0.055 && sweepT > 0.75) {
+        // Crisp percentage label inside larger slices
+        if (share >= 0.06 && sweepT > 0.72) {
           const mid = (startAngle + endAngle) / 2;
           const labelR = (outerR + innerR) / 2;
           const lx = cx + Math.cos(mid) * labelR;
           const ly = cy + Math.sin(mid) * labelR;
-          ctx.fillStyle = '#070b14';
-          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '700 11px "JetBrains Mono", Inter, sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(`${(share * 100).toFixed(1)}%`, lx, ly);
@@ -605,73 +819,89 @@ export const SwimlaneCanvas: React.FC<SwimlaneCanvasProps> = ({
         startAngle = endAngle;
       });
 
-      // Center Donut Total Text
+      // Center Total
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#94a3b8';
       ctx.font = '500 11.5px Inter, system-ui, sans-serif';
-      ctx.fillText(metricMode === 'commits' ? '总 Commit 数' : '总增减行数', cx, cy - 12);
+      ctx.fillText(metricMode === 'commits' ? 'TOTAL COMMITS' : 'LINES CHANGED', cx, cy - 16);
 
       ctx.fillStyle = '#f8fafc';
-      ctx.font = '700 22px "JetBrains Mono", Inter, monospace';
-      ctx.fillText(formatNumber(Math.round(grandTotal * sweepT)), cx, cy + 12);
+      ctx.font = '700 26px "JetBrains Mono", Inter, monospace';
+      ctx.fillText(formatNumber(Math.round(grandTotal * sweepT)), cx, cy + 10);
 
-      // Right-side Ranked Legend List
-      const legendX = cardX + pieAreaW + 14;
-      const legendW = cardW - pieAreaW - 42;
-      const maxVisible = Math.min(pieItems.length, 10);
-      const rowH = Math.min(34, contentH / Math.max(1, maxVisible));
+      // Right-hand Ranked Legend with Avatars & Mini Bars
+      const legendX = cardX + pieAreaW + 12;
+      const legendW = cardW - pieAreaW - 44;
+      const maxVisible = Math.min(pieItems.length, 9);
+      const rowH = Math.min(40, contentH / Math.max(1, maxVisible));
 
       ctx.save();
-      ctx.globalAlpha = overlayAlpha * legendT;
+      ctx.globalAlpha = fadeT * legendT;
+
       for (let i = 0; i < maxVisible; i++) {
         const item = pieItems[i];
         const share = (item.value / grandTotal) * 100;
-        const ry = contentTop + i * rowH + rowH / 2 + (1 - legendT) * 12;
+        const ry = contentTop + i * rowH + rowH / 2 + (1 - legendT) * 10;
+        const img = avatarImagesRef.current.get(item.author.id);
 
-        // Subtle row highlight for top 3
-        if (i < 3) {
-          ctx.fillStyle = 'rgba(30, 41, 59, 0.5)';
+        if (i === 0) {
+          ctx.fillStyle = hexToRgba(item.color, 0.1);
+          ctx.strokeStyle = hexToRgba(item.color, 0.28);
+          ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.roundRect(legendX - 8, ry - rowH * 0.42, legendW + 12, rowH * 0.84, 7);
+          ctx.roundRect(legendX - 8, ry - rowH * 0.42, legendW + 14, rowH * 0.84, 10);
           ctx.fill();
+          ctx.stroke();
         }
 
-        // Color dot
-        ctx.beginPath();
-        ctx.arc(legendX + 6, ry, 5, 0, Math.PI * 2);
-        ctx.fillStyle = item.color;
-        ctx.fill();
+        // Small avatar
+        const avR = Math.min(11, rowH * 0.28);
+        drawAvatar(ctx, legendX + 8, ry, avR, item.author, item.color, true, 0, img);
 
-        // Rank + Name
+        // Name
+        const nameX = legendX + 26;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.font = '500 12.5px Inter, system-ui, sans-serif';
+        ctx.font = `${i < 3 ? '600' : '500'} 12.5px Inter, system-ui, sans-serif`;
         ctx.fillStyle = '#f1f5f9';
-        const maxLabelW = legendW - 135;
-        let nameStr = `${i + 1}. ${item.author.name}`;
-        while (nameStr.length > 4 && ctx.measureText(nameStr).width > maxLabelW) {
+        const maxLabelW = legendW - 145;
+        let nameStr = item.author.name;
+        while (nameStr.length > 3 && ctx.measureText(nameStr).width > maxLabelW) {
           nameStr = nameStr.slice(0, -1);
         }
-        if (nameStr !== `${i + 1}. ${item.author.name}`) nameStr += '…';
-        ctx.fillText(nameStr, legendX + 20, ry);
+        if (nameStr !== item.author.name) nameStr += '…';
+        ctx.fillText(nameStr, nameX, ry - 5);
 
-        // Value + Percentage
+        // Mini share bar under name
+        const miniBarW = Math.max(40, maxLabelW);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+        ctx.beginPath();
+        ctx.roundRect(nameX, ry + 7, miniBarW, 3, 2);
+        ctx.fill();
+
+        ctx.fillStyle = item.color;
+        ctx.beginPath();
+        ctx.roundRect(nameX, ry + 7, Math.max(2, (share / 100) * miniBarW * sweepT), 3, 2);
+        ctx.fill();
+
+        // Exact value + %
         ctx.textAlign = 'right';
         ctx.font = '600 12px "JetBrains Mono", Inter, monospace';
-        ctx.fillStyle = item.color;
+        ctx.fillStyle = lightenHex(item.color, 0.2);
         ctx.fillText(`${share.toFixed(1)}%`, legendX + legendW, ry);
 
         ctx.fillStyle = '#94a3b8';
         ctx.font = '500 11.5px "JetBrains Mono", Inter, monospace';
-        ctx.fillText(formatNumber(item.value), legendX + legendW - 56, ry);
+        ctx.fillText(formatNumber(item.value), legendX + legendW - 58, ry);
       }
+
       ctx.restore();
       ctx.restore();
     }
 
     ctx.restore();
-  }, [data, progress, viewMode, metricMode, sortMode, sortedAuthors, authorMeta, sparkline, canvasRef]);
+  }, [data, progress, viewMode, metricMode, sortMode, sortedAuthors, authorMeta, curves, canvasRef]);
 
   return (
     <div ref={containerRef} className="canvas-stage">

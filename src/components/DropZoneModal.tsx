@@ -4,14 +4,18 @@ import { TimelineData } from '../types';
 import { fetchGitHubTimeline } from '../utils/githubFetcher';
 
 interface DropZoneModalProps {
-  onClose: () => void;
+  onClose?: () => void;
   onLoadData: (data: TimelineData) => void;
+  inline?: boolean;
 }
 
 const CLI_CMD = 'node cli/extract-git.mjs /path/to/your/repo ./timeline.json';
-const PRESETS = ['vitejs/vite', 'vuejs/core', 'shadcn-ui/ui', 'sveltejs/svelte'];
 
-export const DropZoneModal: React.FC<DropZoneModalProps> = ({ onClose, onLoadData }) => {
+export const DropZoneModal: React.FC<DropZoneModalProps> = ({
+  onClose,
+  onLoadData,
+  inline = false,
+}) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<'github' | 'json'>('github');
 
@@ -29,11 +33,11 @@ export const DropZoneModal: React.FC<DropZoneModalProps> = ({ onClose, onLoadDat
 
   const [error, setError] = useState<string | null>(null);
 
-  const handleGitHubSubmit = async (e?: React.FormEvent, overrideRepo?: string) => {
+  const handleGitHubSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const target = (overrideRepo ?? repoInput).trim();
+    const target = repoInput.trim();
     if (!target) {
-      setError('请输入 GitHub 仓库地址，例如 vitejs/vite');
+      setError('请输入 GitHub 仓库地址，例如 owner/repo 或完整链接');
       return;
     }
 
@@ -49,7 +53,7 @@ export const DropZoneModal: React.FC<DropZoneModalProps> = ({ onClose, onLoadDat
         onProgress: (msg) => setStatus(msg),
       });
       onLoadData(timeline);
-      onClose();
+      onClose?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载 GitHub 仓库失败');
     } finally {
@@ -70,7 +74,7 @@ export const DropZoneModal: React.FC<DropZoneModalProps> = ({ onClose, onLoadDat
         throw new Error('该文件不包含任何提交记录。');
       }
       onLoadData(parsed);
-      onClose();
+      onClose?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '解析 JSON 失败');
     }
@@ -82,195 +86,202 @@ export const DropZoneModal: React.FC<DropZoneModalProps> = ({ onClose, onLoadDat
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const content = (
+    <>
+      {inline ? (
+        <>
+          <h2 className="landing-title">Repo Vision</h2>
+          <p className="landing-sub">
+            输入任意 GitHub 仓库，自动生成开发者流光时间线泳道动画与结尾贡献占比饼图，支持导出 60fps 视频。
+          </p>
+        </>
+      ) : (
+        <div className="modal-header">
+          <h2>切换 Git 仓库</h2>
+          {onClose && (
+            <button className="btn" onClick={onClose} disabled={loading} aria-label="关闭">
+              <X size={15} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="modal-tabs">
+        <button
+          className={`btn ${tab === 'github' ? 'btn-primary' : ''}`}
+          onClick={() => {
+            setTab('github');
+            setError(null);
+          }}
+          disabled={loading}
+        >
+          <Globe size={14} />
+          GitHub 仓库直连
+        </button>
+        <button
+          className={`btn ${tab === 'json' ? 'btn-primary' : ''}`}
+          onClick={() => {
+            setTab('json');
+            setError(null);
+          }}
+          disabled={loading}
+        >
+          <Upload size={14} />
+          导入本地 JSON
+        </button>
+      </div>
+
+      {tab === 'github' ? (
+        <form onSubmit={handleGitHubSubmit}>
+          <div className="form-group">
+            <label htmlFor="gh-repo">GitHub 仓库（支持 owner/repo 或完整链接）</label>
+            <input
+              id="gh-repo"
+              className="text-input"
+              type="text"
+              placeholder="例如：https://github.com/owner/repo"
+              value={repoInput}
+              onChange={(e) => setRepoInput(e.target.value)}
+              disabled={loading}
+              autoFocus
+            />
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              marginBottom: 14,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="control-label">展示贡献者上限</span>
+              <div className="segmented">
+                {[10, 15, 20].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className={maxAuthors === n ? 'active' : ''}
+                    onClick={() => setMaxAuthors(n)}
+                    disabled={loading}
+                  >
+                    Top {n}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '5px 9px', fontSize: 11.5 }}
+              onClick={() => setShowToken((s) => !s)}
+              disabled={loading}
+            >
+              <KeyRound size={12} />
+              {showToken ? '隐藏 Token' : '可选：GitHub Token'}
+            </button>
+          </div>
+
+          {showToken && (
+            <div className="form-group">
+              <label htmlFor="gh-token">
+                GitHub Personal Access Token（仅在浏览器直连 api.github.com，用于私有库或突破每小时 60 次限流）
+              </label>
+              <input
+                id="gh-token"
+                className="text-input"
+                type="password"
+                placeholder="ghp_xxxxxxxxxxxx"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                disabled={loading}
+              />
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            style={{ width: '100%', justifyContent: 'center', padding: '10px 14px', fontSize: 13.5 }}
+            disabled={loading}
+          >
+            {loading ? <Loader2 size={15} className="spin" /> : <Globe size={15} />}
+            {loading ? '正在获取仓库数据...' : '生成可视化动画'}
+          </button>
+
+          {status && (
+            <div className="status-text">
+              <Loader2 size={14} className="spin" />
+              <span>{status}</span>
+            </div>
+          )}
+          {error && <div className="error-text">{error}</div>}
+        </form>
+      ) : (
+        <>
+          <div
+            className={`dropzone ${dragging ? 'dragging' : ''}`}
+            onClick={() => inputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file) handleFile(file);
+            }}
+          >
+            <Upload size={28} color="#818cf8" />
+            <p>点击选择或拖拽 timeline.json 到此处</p>
+            <span>适用于私有仓库、GitLab 或超大型本地仓库（纯浏览器解析，不上传数据）</span>
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleFile(file);
+              }}
+            />
+          </div>
+
+          {error && <div className="error-text">{error}</div>}
+
+          <div className="cli-box">
+            <div className="cli-box-title">
+              <span>本地仓库提取命令：</span>
+              <button className="btn" style={{ padding: '4px 8px', fontSize: '11px' }} onClick={handleCopy}>
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+                {copied ? '已复制' : '复制命令'}
+              </button>
+            </div>
+            <div className="cli-code">{CLI_CMD}</div>
+          </div>
+        </>
+      )}
+    </>
+  );
+
+  if (inline) {
+    return (
+      <div className="landing-stage">
+        <div className="landing-card">{content}</div>
+      </div>
+    );
+  }
+
   return (
     <div className="modal-backdrop" onClick={loading ? undefined : onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>加载仓库贡献数据</h2>
-          <button className="btn" onClick={onClose} disabled={loading} aria-label="关闭">
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="modal-tabs">
-          <button
-            className={`btn ${tab === 'github' ? 'btn-primary' : ''}`}
-            onClick={() => {
-              setTab('github');
-              setError(null);
-            }}
-            disabled={loading}
-          >
-            <Globe size={14} />
-            GitHub 仓库直连
-          </button>
-          <button
-            className={`btn ${tab === 'json' ? 'btn-primary' : ''}`}
-            onClick={() => {
-              setTab('json');
-              setError(null);
-            }}
-            disabled={loading}
-          >
-            <Upload size={14} />
-            导入本地 JSON
-          </button>
-        </div>
-
-        {tab === 'github' ? (
-          <form onSubmit={handleGitHubSubmit}>
-            <div className="form-group">
-              <label htmlFor="gh-repo">GitHub 仓库（支持 owner/repo 或完整链接）</label>
-              <input
-                id="gh-repo"
-                className="text-input"
-                type="text"
-                placeholder="例如：vitejs/vite 或 https://github.com/vuejs/core"
-                value={repoInput}
-                onChange={(e) => setRepoInput(e.target.value)}
-                disabled={loading}
-                autoFocus
-              />
-            </div>
-
-            <div className="preset-row">
-              <span className="control-label">快速体验：</span>
-              {PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className="preset-chip"
-                  disabled={loading}
-                  onClick={() => {
-                    setRepoInput(preset);
-                    handleGitHubSubmit(undefined, preset);
-                  }}
-                >
-                  {preset}
-                </button>
-              ))}
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-                marginBottom: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className="control-label">展示贡献者上限</span>
-                <div className="segmented">
-                  {[10, 15, 20].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      className={maxAuthors === n ? 'active' : ''}
-                      onClick={() => setMaxAuthors(n)}
-                      disabled={loading}
-                    >
-                      Top {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: '5px 9px', fontSize: 11.5 }}
-                onClick={() => setShowToken((s) => !s)}
-                disabled={loading}
-              >
-                <KeyRound size={12} />
-                {showToken ? '隐藏 Token' : '可选：GitHub Token'}
-              </button>
-            </div>
-
-            {showToken && (
-              <div className="form-group">
-                <label htmlFor="gh-token">
-                  GitHub Personal Access Token（仅在浏览器直连 api.github.com，用于私有库或突破每小时 60 次限流）
-                </label>
-                <input
-                  id="gh-token"
-                  className="text-input"
-                  type="password"
-                  placeholder="ghp_xxxxxxxxxxxx"
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                  disabled={loading}
-                />
-              </div>
-            )}
-
-            <button
-              type="submit"
-              className="btn btn-primary"
-              style={{ width: '100%', justifyContent: 'center', padding: '10px 14px', fontSize: 13.5 }}
-              disabled={loading}
-            >
-              {loading ? <Loader2 size={15} className="spin" /> : <Globe size={15} />}
-              {loading ? '正在获取仓库数据...' : '生成时间线动画'}
-            </button>
-
-            {status && (
-              <div className="status-text">
-                <Loader2 size={14} className="spin" />
-                <span>{status}</span>
-              </div>
-            )}
-            {error && <div className="error-text">{error}</div>}
-          </form>
-        ) : (
-          <>
-            <div
-              className={`dropzone ${dragging ? 'dragging' : ''}`}
-              onClick={() => inputRef.current?.click()}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragging(false);
-                const file = e.dataTransfer.files?.[0];
-                if (file) handleFile(file);
-              }}
-            >
-              <Upload size={28} color="#38bdf8" />
-              <p>点击选择或拖拽 timeline.json 到此处</p>
-              <span>适用于私有仓库、GitLab 或超大型本地仓库（纯浏览器解析，不上传数据）</span>
-              <input
-                ref={inputRef}
-                type="file"
-                accept=".json,application/json"
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleFile(file);
-                }}
-              />
-            </div>
-
-            {error && <div className="error-text">{error}</div>}
-
-            <div className="cli-box">
-              <div className="cli-box-title">
-                <span>本地仓库提取命令：</span>
-                <button className="btn" style={{ padding: '4px 8px', fontSize: '11px' }} onClick={handleCopy}>
-                  {copied ? <Check size={12} /> : <Copy size={12} />}
-                  {copied ? '已复制' : '复制命令'}
-                </button>
-              </div>
-              <div className="cli-code">{CLI_CMD}</div>
-            </div>
-          </>
-        )}
+        {content}
       </div>
     </div>
   );

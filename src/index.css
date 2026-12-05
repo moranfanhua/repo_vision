@@ -1,13 +1,13 @@
 :root {
   color-scheme: dark;
-  --bg-app: #070b14;
-  --bg-panel: #0f1626;
-  --bg-panel-hover: #172036;
-  --border-subtle: rgba(148, 163, 184, 0.14);
+  --bg-app: #05070e;
+  --bg-panel: #0b101e;
+  --bg-panel-hover: #141c31;
+  --border-subtle: rgba(255, 255, 255, 0.08);
   --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
-  --accent: #38bdf8;
-  --accent-strong: #0ea5e9;
+  --accent: #6366f1;
+  --accent-strong: #4f46e5;
   --danger: #fb7185;
 }
 
@@ -456,4 +456,40 @@ body,
   to {
     transform: rotate(360deg);
   }
+}
+
+/* Clean Empty Landing Workspace */
+.landing-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 15%, rgba(99, 102, 241, 0.14) 0%, #05070e 62%);
+}
+
+.landing-card {
+  width: 100%;
+  max-width: 540px;
+  background: rgba(11, 16, 30, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 20px;
+  padding: 28px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+}
+
+.landing-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin-bottom: 6px;
+}
+
+.landing-sub {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-bottom: 20px;
+  line-height: 1.5;
 }

@@ -160,6 +160,7 @@ export async function fetchGitHubTimeline({
 
       return {
         login: item.author!.login,
+        avatarUrl: item.author!.avatar_url,
         totalCommits,
         totalLines,
         firstCommitAt,
@@ -185,6 +186,7 @@ export async function fetchGitHubTimeline({
       id,
       name: contributor.login,
       email: `${contributor.login}@users.noreply.github.com`,
+      avatarUrl: contributor.avatarUrl,
       totalCommits: contributor.totalCommits,
       totalLines: contributor.totalLines,
       firstCommitAt: contributor.firstCommitAt,
